@@ -2,10 +2,13 @@ package com.studytrack.myapplication
 
 import android.content.Context
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import android.widget.Toast
+import androidx.camera.core.*
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -23,7 +26,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
@@ -33,6 +35,8 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -44,8 +48,12 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
+import com.google.accompanist.permissions.*
+import com.google.mlkit.vision.barcode.BarcodeScanning
+import com.google.mlkit.vision.common.InputImage
 import com.studytrack.myapplication.data.AppDatabase
 import com.studytrack.myapplication.data.entity.StudySession
+import com.studytrack.myapplication.data.model.Quote
 import com.studytrack.myapplication.data.repository.FirestoreRepository
 import com.studytrack.myapplication.ui.screens.*
 import com.studytrack.myapplication.ui.theme.MyApplicationTheme
@@ -53,6 +61,8 @@ import com.studytrack.myapplication.ui.viewmodel.StudyViewModel
 import com.studytrack.myapplication.ui.viewmodel.StudyUiState
 import java.text.SimpleDateFormat
 import java.util.*
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 class StudyViewModelFactory(
     private val context: Context
@@ -84,8 +94,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-
-
 sealed class Screen(val route: String, val label: String, val icon: ImageVector) {
     object Home : Screen("home", "Home", Icons.Default.Home)
     object LocalHistory : Screen("history", "History", Icons.Default.History)
@@ -105,7 +113,6 @@ fun MainContent(viewModel: StudyViewModel) {
     val currentDestination = navBackStackEntry?.destination
     val uiState by viewModel.uiState.collectAsState()
 
-    // Define which screens appear in the bottom navigation
     val bottomNavItems = listOf(
         Screen.Home,
         Screen.LocalHistory,
@@ -186,7 +193,6 @@ fun MainContent(viewModel: StudyViewModel) {
             composable(Screen.CloudLeaderboard.route) {
                 val context = LocalContext.current
                 
-                // Observe sync status for Toasts
                 LaunchedEffect(uiState.syncStatus) {
                     uiState.syncStatus?.let { result ->
                         when (result) {
@@ -219,7 +225,21 @@ fun MainContent(viewModel: StudyViewModel) {
     }
 }
 
-// Detailed Screen Implementations
+// --- REST API Components ---
+interface QuoteApiService {
+    @retrofit2.http.GET("quotes/random")
+    suspend fun getRandomQuote(): Quote
+}
+
+object RetrofitClient {
+    val instance: QuoteApiService by lazy {
+        retrofit2.Retrofit.Builder()
+            .baseUrl("https://dummyjson.com/")
+            .addConverterFactory(retrofit2.converter.gson.GsonConverterFactory.create())
+            .build()
+            .create(QuoteApiService::class.java)
+    }
+}
 
 @Composable
 fun HomeScreen(uiState: StudyUiState, onHistoryClick: () -> Unit, onAddSessionClick: () -> Unit) {
@@ -227,7 +247,7 @@ fun HomeScreen(uiState: StudyUiState, onHistoryClick: () -> Unit, onAddSessionCl
     val hours = totalMinutes / 60
     val mins = totalMinutes % 60
     val sessionCount = uiState.sessions.size
-    val dailyGoalMinutes = 480f // 8 hours
+    val dailyGoalMinutes = 480f
 
     LazyColumn(
         modifier = Modifier
@@ -265,10 +285,42 @@ fun HomeScreen(uiState: StudyUiState, onHistoryClick: () -> Unit, onAddSessionCl
                     }
                 }
             }
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(16.dp))
         }
 
-        // Main Progress Card
+        item {
+            Card(
+                modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                shape = RoundedCornerShape(16.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.4f))
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(Icons.Default.FormatQuote, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(24.dp))
+                        Spacer(Modifier.width(8.dp))
+                        Text("Daily Inspiration", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+                        if (uiState.isQuoteLoading) {
+                            Spacer(Modifier.weight(1f))
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                        }
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = uiState.dailyQuote.quote,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontStyle = androidx.compose.ui.text.font.FontStyle.Italic
+                    )
+                    Text(
+                        text = "- ${uiState.dailyQuote.author}",
+                        style = MaterialTheme.typography.labelMedium,
+                        modifier = Modifier.align(Alignment.End),
+                        color = MaterialTheme.colorScheme.outline
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+
         item {
             ElevatedCard(
                 modifier = Modifier.fillMaxWidth(),
@@ -323,7 +375,6 @@ fun HomeScreen(uiState: StudyUiState, onHistoryClick: () -> Unit, onAddSessionCl
             Spacer(modifier = Modifier.height(16.dp))
         }
 
-        // Stats Grid
         item {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                 StatCard(
@@ -338,7 +389,7 @@ fun HomeScreen(uiState: StudyUiState, onHistoryClick: () -> Unit, onAddSessionCl
                     title = "Streak",
                     value = "5 Days",
                     icon = Icons.Default.Whatshot,
-                    containerColor = Color(0xFFFFF1F1), // Soft Red
+                    containerColor = Color(0xFFFFF1F1),
                     contentColor = Color(0xFFD32F2F)
                 )
             }
@@ -356,7 +407,7 @@ fun HomeScreen(uiState: StudyUiState, onHistoryClick: () -> Unit, onAddSessionCl
                     title = "XP Points",
                     value = "${totalMinutes * 10}",
                     icon = Icons.Default.Stars,
-                    containerColor = Color(0xFFFFF9C4), // Soft Yellow
+                    containerColor = Color(0xFFFFF9C4),
                     contentColor = Color(0xFFFBC02D)
                 )
             }
@@ -551,12 +602,30 @@ fun LocalHistoryScreen(sessions: List<StudySession>, onEditSession: (Int) -> Uni
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalPermissionsApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun AddStudySessionScreen(onSave: (String, Int, String) -> Unit, onBackClick: () -> Unit) {
     var subject by remember { mutableStateOf("") }
     var duration by remember { mutableStateOf("") }
     var notes by remember { mutableStateOf("") }
+    var showScanner by remember { mutableStateOf(false) }
+
+    val cameraPermissionState = rememberPermissionState(android.Manifest.permission.CAMERA)
+
+    if (showScanner) {
+        if (cameraPermissionState.status.isGranted) {
+            BarcodeScannerDialog(
+                onResult = { 
+                    subject = it
+                    showScanner = false 
+                },
+                onDismiss = { showScanner = false }
+            )
+        } else {
+            LaunchedEffect(Unit) { cameraPermissionState.launchPermissionRequest() }
+            showScanner = false
+        }
+    }
 
     Scaffold(
         topBar = {
@@ -573,6 +642,11 @@ fun AddStudySessionScreen(onSave: (String, Int, String) -> Unit, onBackClick: ()
                 label = { Text("Subject") },
                 modifier = Modifier.fillMaxWidth(),
                 leadingIcon = { Icon(Icons.Default.Book, null) },
+                trailingIcon = {
+                    IconButton(onClick = { showScanner = true }) {
+                        Icon(Icons.Default.QrCodeScanner, "Scan Barcode")
+                    }
+                },
                 shape = MaterialTheme.shapes.medium
             )
             Spacer(Modifier.height(16.dp))
@@ -602,6 +676,73 @@ fun AddStudySessionScreen(onSave: (String, Int, String) -> Unit, onBackClick: ()
                 enabled = subject.isNotBlank() && duration.isNotBlank()
             ) {
                 Text("Save Session")
+            }
+        }
+    }
+}
+
+@Composable
+fun BarcodeScannerDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) {
+    val context = LocalContext.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
+    val cameraExecutor: ExecutorService = remember { Executors.newSingleThreadExecutor() }
+
+    androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
+        Card(modifier = Modifier.fillMaxWidth().height(450.dp)) {
+            Column {
+                Box(modifier = Modifier.weight(1f)) {
+                    AndroidView(
+                        factory = { ctx ->
+                            val previewView = PreviewView(ctx)
+                            val cameraProviderFuture = ProcessCameraProvider.getInstance(ctx)
+                            
+                            cameraProviderFuture.addListener({
+                                val cameraProvider = cameraProviderFuture.get()
+                                val preview = androidx.camera.core.Preview.Builder().build().also {
+                                    it.setSurfaceProvider(previewView.surfaceProvider)
+                                }
+
+                                val imageAnalysis = ImageAnalysis.Builder()
+                                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                                    .build()
+
+                                val scanner = BarcodeScanning.getClient()
+
+                                imageAnalysis.setAnalyzer(cameraExecutor) { imageProxy ->
+                                    @androidx.annotation.OptIn(ExperimentalGetImage::class)
+                                    val mediaImage = imageProxy.image
+                                    if (mediaImage != null) {
+                                        val image = InputImage.fromMediaImage(mediaImage, imageProxy.imageInfo.rotationDegrees)
+                                        scanner.process(image)
+                                            .addOnSuccessListener { barcodes ->
+                                                barcodes.firstOrNull()?.rawValue?.let { code ->
+                                                    onResult(code)
+                                                }
+                                            }
+                                            .addOnCompleteListener { imageProxy.close() }
+                                    }
+                                }
+
+                                try {
+                                    cameraProvider.unbindAll()
+                                    cameraProvider.bindToLifecycle(
+                                        lifecycleOwner,
+                                        CameraSelector.DEFAULT_FRONT_CAMERA,
+                                        preview,
+                                        imageAnalysis
+                                    )
+                                } catch (e: Exception) {
+                                    e.printStackTrace()
+                                }
+                            }, ContextCompat.getMainExecutor(ctx))
+                            previewView
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                Button(onClick = onDismiss, modifier = Modifier.fillMaxWidth().padding(8.dp)) {
+                    Text("Close Scanner")
+                }
             }
         }
     }
@@ -713,7 +854,9 @@ fun CloudLeaderboardScreen(uiState: StudyUiState, onRefresh: () -> Unit, onSync:
                             ListItem(
                                 headlineContent = { Text(goal.userName, fontWeight = FontWeight.Bold) },
                                 supportingContent = { 
-                                    val dateStr = goal.lastUpdated?.let { SimpleDateFormat("MMM dd", Locale.getDefault()).format(it) } ?: "N/A"
+                                    val dateStr = goal.lastUpdated?.let { 
+                                        SimpleDateFormat("MMM dd, HH:mm", Locale.getDefault()).format(it) 
+                                    } ?: "Syncing..."
                                     Text("Last synced: $dateStr") 
                                 },
                                 trailingContent = { 
@@ -855,7 +998,6 @@ fun EmptyState(modifier: Modifier = Modifier, icon: ImageVector, title: String, 
 @Composable
 fun MainPreview() {
     MyApplicationTheme {
-        // Preview can't easily provide a real ViewModel, but we can mock or just show a sub-component
         Text("Main Content Preview")
     }
 }
